@@ -1,6 +1,158 @@
 // 이 파일은 학생이 같은 프로젝트에서 이어서 구현합니다.
 // 제공 UI를 받은 것만으로 단계 완료를 인정하지 않습니다.
-export function createStudentView() {
+export function createStudentView({ api } = {}) {
+  const pcPanel = (() => {
+    const path = '/api/pc/status';
+    const maxAge = 60000; // UI freshness policy, not a security threshold.
+    const history = [];
+    let state = 'idle', sample = null, detail = '', mounted = null, timer = null;
+    const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+    const count = (v) => Number.isSafeInteger(v) && v >= 0;
+    const timestamp = (v) => typeof v === 'string' && Number.isFinite(Date.parse(v));
+    const stamp = (v) => new Date(v).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' }) + ' KST';
+    const gib = (v) => (v / 1073741824).toFixed(2) + ' GiB';
+    const pct = (a,b) => (a / b * 100).toFixed(1) + '%';
+    const readable = (m) => m?.state === 'ok' || m?.state === 'partial';
+    const metricReasons = new Map([
+      ['permission_denied', '현재 권한으로 읽을 수 없습니다.'],
+      ['unsupported', '현재 운영체제에서 이 항목을 지원하지 않습니다.'],
+      ['timeout', '조회 시간이 초과되었습니다. 다시 조회해 주세요.'],
+      ['invalid_sample', '표본을 계산할 수 없습니다. 다시 조회해 주세요.'],
+      ['invalid_response', '읽은 값의 형식을 확인할 수 없습니다.'],
+      ['query_failed', '시스템에서 값을 읽지 못했습니다. 다시 조회해 주세요.'],
+    ]);
+    const metric = (m, valid, value) => {
+      if (readable(m) && valid) return {state: m.state === 'partial' ? '부분 결과' : '실측', value};
+      return {state: '확인 불가', value: null, reason: metricReasons.get(m?.reason) ?? '조회 응답을 확인할 수 없습니다.'};
+    };
+    function parse(response) {
+      const d = response?.data;
+      if (response?.ok !== true || d?.schema !== 'aleph.on.pc-status.v1' ||
+          d.source !== 'local-pc' || response?.meta?.mode === 'demo' ||
+          !timestamp(d.measuredAt) || Date.parse(d.measuredAt) > Date.now() + 5000 ||
+          !d.metrics || typeof d.metrics !== 'object' || Array.isArray(d.metrics)) return null;
+      const {cpu:c, memory:m, disk:k, firewall:f, events:e, network:n} = d.metrics;
+      const cpu = metric(c, finite(c?.usagePercent) && c.usagePercent >= 0 && c.usagePercent <= 100 && finite(c?.sampleMs) && c.sampleMs > 0, c);
+      const memory = metric(m, count(m?.usedBytes) && count(m?.totalBytes) && m.totalBytes > 0 && m.usedBytes <= m.totalBytes, m);
+      const disk = metric(k, count(k?.freeBytes) && count(k?.totalBytes) && k.totalBytes > 0 && k.freeBytes <= k.totalBytes, k);
+      const profiles = Array.isArray(f?.profiles) ? f.profiles : [];
+      const names = ['Domain','Private','Public'];
+      const validProfiles = profiles.length === 3 && names.every(name => profiles.filter(p => p?.name === name && typeof p.enabled === 'boolean').length === 1);
+      const firewall = metric(f, validProfiles, f);
+      const events = metric(e, count(e?.warningCount) && count(e?.errorCount) && typeof e?.truncated === 'boolean' && count(e?.sampleLimit) && e.sampleLimit > 0 && timestamp(e?.since) && Date.parse(e.since) <= Date.parse(d.measuredAt), e);
+      if (events.value?.truncated) events.state = '부분 결과';
+      const network = metric(n, count(n?.interfaceCount) && count(n?.ipv4Count), n);
+      return { measuredAt:d.measuredAt, cpu,memory,disk,firewall,events,network };
+    }
+    const add = (parent, tag, value) => { const el = document.createElement(tag); el.textContent = value; parent.appendChild(el); return el; };
+    const row = (body, name, m, format) => {
+      const tr = document.createElement('tr');
+      add(tr,'th',name).scope = 'row'; add(tr,'td',m.state); add(tr,'td',m.value ? format(m.value) : m.reason); body.appendChild(tr);
+    };
+    const formatCpu = v => `${v.usagePercent}% · ${v.sampleMs}ms 표본`;
+    const formatMem = v => `${pct(v.usedBytes,v.totalBytes)} (${gib(v.usedBytes)} / ${gib(v.totalBytes)})`;
+    const formatDisk = v => `${gib(v.freeBytes)} 여유 / ${gib(v.totalBytes)} (${pct(v.freeBytes,v.totalBytes)} 여유)`;
+    const formatFirewall = v => v.profiles.map(p => `${p.name}: ${p.enabled ? '켜짐' : '꺼짐'}`).join(' · ');
+    const formatEvents = v => `경고 ${v.warningCount}건 · 오류 ${v.errorCount}건 · ${stamp(v.since)} 이후 · 최대 ${v.sampleLimit}건${v.truncated ? ' (일부 집계)' : ''}`;
+    function draw() {
+      if (!mounted) return;
+      const {body, button, notice} = mounted;
+      button.setAttribute('aria-disabled', String(state === 'loading'));
+      button.textContent = state === 'idle' ? '내 PC 실측 조회' : state === 'loading' ? '조회 중…' : '다시 조회';
+      body.setAttribute('aria-busy', String(state === 'loading'));
+      body.replaceChildren();
+      notice.textContent = state === 'loading' ? '실제 PC 조회 중…' : state === 'idle' ? '미조회 · 버튼을 눌러 실제 PC를 조회하세요.' : detail;
+      if (state === 'ready' && sample) {
+        const stale = Date.now() - Date.parse(sample.measuredAt) >= maxAge;
+        const metrics = [sample.cpu, sample.memory, sample.disk, sample.network, sample.firewall, sample.events];
+        const known = metrics.filter(m => m.state === '실측').length;
+        const partial = metrics.filter(m => m.state === '부분 결과').length;
+        notice.textContent = `${stale ? '오래됨 · 이전 측정' : known === metrics.length ? '조회 성공' : known + partial > 0 ? '부분 결과' : '확인 불가'} · 실측 ${known}/${metrics.length} · 부분 ${partial}개 · 확인 불가 ${metrics.length - known - partial}개`;
+        add(body,'p',`출처: local-pc / ${path} · 측정: ${stamp(sample.measuredAt)} · 60초 이후 오래됨 표시`);
+        const table = document.createElement('table');
+        const head = document.createElement('thead'), tr = document.createElement('tr');
+        for (const label of ['항목', '조회 상태', '측정값 / 확인 불가 사유']) add(tr,'th',label).scope='col';
+        head.appendChild(tr); table.appendChild(head);
+        const tb = document.createElement('tbody');
+        row(tb,'CPU',sample.cpu,formatCpu); row(tb,'메모리',sample.memory,formatMem);
+        row(tb,'디스크',sample.disk,formatDisk); row(tb,'방화벽',sample.firewall,formatFirewall);
+        row(tb,'Windows 기록 (System · Application)',sample.events,formatEvents);
+        row(tb,'네트워크 구성',sample.network,v=>`인터페이스 ${v.interfaceCount}개 · IPv4 ${v.ipv4Count}개`);
+        table.appendChild(tb); body.appendChild(table);
+        add(body,'h4','관찰 근거');
+        if (stale) add(body,'p','이전 측정의 관찰입니다. 현재 상태를 확인하려면 다시 조회하세요.');
+        const observations = [];
+        if (sample.disk.value && sample.disk.value.freeBytes / sample.disk.value.totalBytes < .10) observations.push('디스크 여유 10% 미만: 공간 사용량 확인 권장. 10%는 학생 관찰 기준이며 침해 판정이 아닙니다.');
+        if (sample.firewall.value) for (const p of sample.firewall.value.profiles) if (!p.enabled) observations.push(`${p.name} 방화벽 프로필 꺼짐 관찰: 설정이 의도된 것인지 확인하세요.`);
+        if (sample.events.value && (sample.events.value.warningCount || sample.events.value.errorCount)) observations.push(`Windows 기록 경고 ${sample.events.value.warningCount}건 / 오류 ${sample.events.value.errorCount}건: 상세 원인은 이 집계만으로 확인할 수 없습니다.`);
+        if (sample.events.value?.truncated) observations.push('Windows 기록은 일부 집계입니다. 전체 건수로 해석하지 마세요.');
+        if (known + partial < metrics.length) observations.push('조회하지 못한 항목은 안전하다고 판단할 수 없습니다.');
+        const ul = document.createElement('ul');
+        for (const line of observations) add(ul,'li',line);
+        if (!observations.length) add(ul,'li','정한 관찰 규칙에 해당하는 항목 없음. 안전 또는 이상 없음 판정이 아닙니다.');
+        body.appendChild(ul);
+        add(body,'p','Windows 기록은 경고·오류 집계입니다. 침해·공격 탐지에는 별도의 근거가 필요합니다.');
+      }
+      add(body,'h4','측정 이력 · 현재 탭 메모리');
+      add(body,'p','성공한 실측의 과거 기록 최대 30개를 보관하고 최근 10개를 표시합니다. 새로고침하면 초기화됩니다. 현재 조회 실패와는 별개입니다.');
+      if (!history.length) { add(body,'p','실측 기록 없음'); return; }
+      const t = document.createElement('table'), h = document.createElement('thead'), r = document.createElement('tr');
+      for (const label of ['측정 시각 (KST)','CPU','메모리','디스크 여유']) add(r,'th',label).scope='col';
+      h.appendChild(r); t.appendChild(h); const b=document.createElement('tbody');
+      for (const s of history.slice(-10).reverse()) {
+        const x=document.createElement('tr');
+        for (const v of [stamp(s.measuredAt),s.cpu,s.memory,s.disk]) {
+          if (typeof v==='string') add(x,'td',v); else add(x,'td',v.value ? (v===s.cpu ? `${v.value.usagePercent}%` : v===s.memory ? pct(v.value.usedBytes,v.value.totalBytes) : pct(v.value.freeBytes,v.value.totalBytes)) + (v.state==='부분 결과' ? ' (부분)' : '') : '확인 불가');
+        }
+        b.appendChild(x);
+      }
+      t.appendChild(b); body.appendChild(t);
+    }
+    function schedule() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (state !== 'ready' || !sample) return;
+      const remaining = maxAge - (Date.now() - Date.parse(sample.measuredAt));
+      if (remaining > 0) timer = setTimeout(() => { timer=null; if (mounted?.body.isConnected) draw(); }, remaining + 20);
+    }
+    async function read() {
+      if (state === 'loading') return;
+      if (typeof api?.get !== 'function') { state='failure'; detail='지원 없음 · 학생 API를 사용할 수 없습니다.'; sample=null; draw(); return; }
+      state='loading'; sample=null; detail=''; draw(); schedule();
+      try {
+        const response = await api.get(path);
+        if (response?.ok !== true) {
+          const code = response?.error?.code;
+          state='failure'; detail=code==='NOT_ALLOWED' ? '지원 없음 · 제공 내 PC 상태 카드를 이용하세요.' : /DENIED|FORBIDDEN|PERMISSION/.test(String(code)) ? '권한 부족 · 현재 권한으로 값을 읽을 수 없습니다. 아래 과거 이력은 별도로 확인할 수 있습니다.' : '조회 실패 · 실제 조회값 없음. 다시 조회해 주세요.';
+        } else {
+          const parsed = parse(response);
+          if (!parsed) { state='failure'; detail='확인 불가 · 실제 PC 응답의 출처, 형식 또는 시각을 확인하지 못했습니다. 다시 조회해 주세요.'; }
+          else {
+            state='ready'; sample=parsed;
+            if ([parsed.cpu,parsed.memory,parsed.disk,parsed.firewall,parsed.events,parsed.network].some(m=>m.value) && !history.some(s=>s.measuredAt===parsed.measuredAt)) { history.push(parsed); if(history.length>30) history.shift(); }
+          }
+        }
+      } catch { state='failure'; detail='조회 실패 · 실제 조회값 없음. 다시 조회해 주세요.'; }
+      draw(); schedule();
+    }
+    const sdpLabels = {
+      disconnected: 'SDP 미연결',
+      demo: 'SDP 미연결 · 서버 화면은 예제 자료',
+      connected: 'SDP 연결됨',
+      unknown: 'SDP 연결 확인 불가',
+    };
+    return (parent, mode) => {
+      const panel = document.createElement('section'); panel.className='card';
+      add(panel,'h3','내 PC 실측 관제');
+      add(panel,'p','CPU·메모리·디스크 / 네트워크·방화벽·Windows 기록 / 측정 이력');
+      add(panel,'p',sdpLabels[mode] ?? sdpLabels.unknown);
+      add(panel,'p','PC 측정값은 이 앱이 실행 중인 PC에서 읽습니다.');
+      const button=add(panel,'button','내 PC 실측 조회'); button.type='button';
+      const notice=add(panel,'p',''); notice.setAttribute('role','status');
+      const body=document.createElement('div'); panel.appendChild(body); parent.appendChild(panel);
+      mounted={body,button,notice}; button.addEventListener('click',read); draw(); schedule();
+    };
+  })();
   return {
     renderIdentity({ me, devices, sessions } = {}) {
       const root = document.createElement('div');
@@ -318,6 +470,7 @@ export function createStudentView() {
     },
     renderStatus({ devices, sessions, notifications, diagnostics, mode } = {}) {
       const root = document.createElement('div');
+      pcPanel(root, mode);
       const addText = (parent, tag, text) => {
         const node = document.createElement(tag);
         node.textContent = text;

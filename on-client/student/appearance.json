@@ -1,0 +1,9 @@
+{
+  "schema": "alekov.student-appearance.v1",
+  "dashboardPreset": "student-first",
+  "palette": {
+    "accent": "#174F64",
+    "background": "#F1F6F8",
+    "surface": "#FFFFFF"
+  }
+}
